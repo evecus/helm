@@ -141,9 +141,35 @@ async fn default_wallpaper() -> Response {
     resp
 }
 
-/// GET /uploads/*：对应 gin 的 r.Static("/uploads", DataDir/uploads)。
+/// 若请求的 If-None-Match 命中 etag，则返回 304（带缓存头）。
+fn not_modified_if_match(req_headers: &axum::http::HeaderMap, etag: &str) -> Option<Response> {
+    let hit = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"))
+        .unwrap_or(false);
+    if hit {
+        Some(
+            Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, etag)
+                .header(header::CACHE_CONTROL, UPLOAD_CACHE_CONTROL)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    } else {
+        None
+    }
+}
+
+/// 上传文件名含随机串（内容不变），可放心长缓存；浏览器刷新时不再重新下载图标。
+const UPLOAD_CACHE_CONTROL: &str = "public, max-age=2592000";
+
+/// GET /uploads/*：对应 gin 的 r.Static("/uploads", DataDir/uploads)，
+/// 额外带 ETag + Cache-Control，避免经 frp 反代时每次刷新都重新下载全部图标。
 async fn serve_upload(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Path(path): Path<String>,
 ) -> Response {
     let rel = path.trim_start_matches('/');
@@ -151,12 +177,30 @@ async fn serve_upload(
         return not_found();
     }
     let full = state.uploads_dir.join(rel);
-    match std::fs::read(&full) {
+    let meta = match tokio::fs::metadata(&full).await {
+        Ok(m) if m.is_file() => m,
+        _ => return not_found(),
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let etag = format!("\"{:x}-{:x}\"", mtime, meta.len());
+    if let Some(resp) = not_modified_if_match(&headers, &etag) {
+        return resp;
+    }
+    match tokio::fs::read(&full).await {
         Ok(data) => {
             let mime = mime_guess::from_path(&full)
                 .first_or_octet_stream()
                 .to_string();
-            bytes_response(StatusCode::OK, &mime, data)
+            let mut resp = bytes_response(StatusCode::OK, &mime, data);
+            let h = resp.headers_mut();
+            h.insert(header::ETAG, etag.parse().unwrap());
+            h.insert(header::CACHE_CONTROL, UPLOAD_CACHE_CONTROL.parse().unwrap());
+            resp
         }
         Err(_) => not_found(),
     }
@@ -164,6 +208,7 @@ async fn serve_upload(
 
 /// NoRoute：/assets/ 与少量根图标走真实静态文件，其余 SPA fallback 到 index.html。
 async fn frontend_fallback(req: Request) -> Response {
+    let req_headers = req.headers().clone();
     let path = req.uri().path();
     let is_static = path.starts_with("/assets/")
         || path == "/favicon.ico"
@@ -173,10 +218,24 @@ async fn frontend_fallback(req: Request) -> Response {
         let key = path.trim_start_matches('/');
         return match DistFiles::get(key) {
             Some(file) => {
+                let etag = format!("\"{}\"", hex::encode(file.metadata.sha256_hash()));
+                if let Some(resp) = not_modified_if_match(&req_headers, &etag) {
+                    return resp;
+                }
                 let mime = mime_guess::from_path(key)
                     .first_or_octet_stream()
                     .to_string();
-                bytes_response(StatusCode::OK, &mime, file.data.into_owned())
+                let mut resp = bytes_response(StatusCode::OK, &mime, file.data.into_owned());
+                let h = resp.headers_mut();
+                h.insert(header::ETAG, etag.parse().unwrap());
+                // /assets/ 下是带内容哈希的文件名，可长期缓存；根图标则每天重新验证
+                let cc = if path.starts_with("/assets/") {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "public, max-age=86400"
+                };
+                h.insert(header::CACHE_CONTROL, cc.parse().unwrap());
+                resp
             }
             None => not_found(),
         };
